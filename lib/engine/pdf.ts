@@ -1,0 +1,505 @@
+import { EncryptedPDFError, PDFDocument } from "@cantoo/pdf-lib";
+import { LIMITS } from "../limits";
+import { CleanError, type CleanReport, type PdfOptions } from "./types";
+
+/**
+ * PDF cleaning engine.
+ *
+ * pdf-lib handles page removal, CropBox changes, and saving. pdfjs-dist is used
+ * only for read-only content analysis: text, image, and vector operators, plus
+ * their bounding boxes. No PDF content is rewritten beyond the CropBox.
+ *
+ * Deliberately free of Next.js and Node-only imports so it can later run in
+ * the browser (see section 4.4 of project_overview.md).
+ */
+
+type PdfjsModule = typeof import("pdfjs-dist/legacy/build/pdf.mjs");
+
+let pdfjsPromise: Promise<PdfjsModule> | null = null;
+
+function loadPdfjs(): Promise<PdfjsModule> {
+  pdfjsPromise ??= import("pdfjs-dist/legacy/build/pdf.mjs");
+  return pdfjsPromise;
+}
+
+interface BBox {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+interface PageAnalysis {
+  blank: boolean;
+  bbox: BBox | null;
+}
+
+interface PageBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+interface AnalyzablePage {
+  view: number[];
+  getTextContent: () => Promise<{ items: unknown[] }>;
+  getOperatorList: () => Promise<{ fnArray: number[]; argsArray: unknown[][] }>;
+  cleanup: () => void;
+}
+
+const WHITE_THRESHOLD = 0.98;
+const BACKGROUND_COVERAGE = 0.9;
+
+function emptyBBox(): BBox {
+  return { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
+}
+
+function addPoint(box: BBox, x: number, y: number): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  box.minX = Math.min(box.minX, x);
+  box.minY = Math.min(box.minY, y);
+  box.maxX = Math.max(box.maxX, x);
+  box.maxY = Math.max(box.maxY, y);
+}
+
+function addBox(target: BBox, source: BBox): void {
+  addPoint(target, source.minX, source.minY);
+  addPoint(target, source.maxX, source.maxY);
+}
+
+function finalizeBBox(box: BBox): BBox | null {
+  if (!Number.isFinite(box.minX) || !Number.isFinite(box.minY)) return null;
+  if (box.maxX <= box.minX || box.maxY <= box.minY) return null;
+  return box;
+}
+
+function applyMatrix(matrix: number[], x: number, y: number): [number, number] {
+  return [
+    matrix[0] * x + matrix[2] * y + matrix[4],
+    matrix[1] * x + matrix[3] * y + matrix[5],
+  ];
+}
+
+function matrixBBox(matrix: number[], width: number, height: number): BBox {
+  const box = emptyBBox();
+  for (const [x, y] of [
+    [0, 0],
+    [width, 0],
+    [0, height],
+    [width, height],
+  ]) {
+    const [px, py] = applyMatrix(matrix, x, y);
+    addPoint(box, px, py);
+  }
+  return box;
+}
+
+function readMinMax(value: unknown): BBox | null {
+  if (!value || typeof value !== "object") return null;
+
+  const source = value as Record<string, unknown>;
+  const numbers = [0, 1, 2, 3].map((key) => source[key]);
+
+  if (!numbers.every((item): item is number => typeof item === "number")) {
+    return null;
+  }
+
+  return { minX: numbers[0], minY: numbers[1], maxX: numbers[2], maxY: numbers[3] };
+}
+
+function textItemBox(item: {
+  str?: string;
+  transform?: number[];
+  width?: number;
+  height?: number;
+}): BBox | null {
+  if (!item.str || item.str.trim().length === 0) return null;
+  const transform = item.transform;
+  if (!transform || transform.length < 6) return null;
+
+  const [a, b, c, d, e, f] = transform;
+  const width = item.width ?? 0;
+  const height = item.height ?? Math.hypot(c, d);
+
+  const directionLength = Math.hypot(a, b) || 1;
+  const upLength = Math.hypot(c, d) || 1;
+  const directionX = a / directionLength;
+  const directionY = b / directionLength;
+  const upX = c / upLength;
+  const upY = d / upLength;
+
+  const baselineX = e + directionX * width;
+  const baselineY = f + directionY * width;
+
+  const box = emptyBBox();
+  addPoint(box, e, f);
+  addPoint(box, baselineX, baselineY);
+  addPoint(box, e + upX * height, f + upY * height);
+  addPoint(box, baselineX + upX * height, baselineY + upY * height);
+  return finalizeBBox(box);
+}
+
+function colorIsWhite(kind: "rgb" | "gray" | "cmyk", args: unknown[]): boolean {
+  if (kind === "rgb") {
+    const value = args[0];
+    if (typeof value !== "string") return false;
+    const match = /^#([0-9a-f]{6})$/i.exec(value);
+    if (!match) return false;
+    const hex = match[1];
+    const channels = [0, 2, 4].map((index) => parseInt(hex.slice(index, index + 2), 16) / 255);
+    return channels.every((channel) => channel >= WHITE_THRESHOLD);
+  }
+
+  if (kind === "gray") {
+    const value = Number(args[0]);
+    return Number.isFinite(value) && value >= WHITE_THRESHOLD;
+  }
+
+  const channels = args.slice(0, 4).map(Number);
+  if (channels.length < 4 || channels.some((channel) => !Number.isFinite(channel))) return false;
+  return channels.every((channel) => channel <= 1 - WHITE_THRESHOLD);
+}
+
+async function analyzePage(pdfjs: PdfjsModule, page: AnalyzablePage): Promise<PageAnalysis> {
+  const { OPS } = pdfjs;
+  const [viewMinX, viewMinY, viewMaxX, viewMaxY] = page.view;
+  const pageArea = Math.max(0, (viewMaxX - viewMinX) * (viewMaxY - viewMinY));
+
+  const contentBox = emptyBBox();
+  let hasText = false;
+  let hasImage = false;
+  let hasVector = false;
+  let bboxUnknown = false;
+
+  const text = await page.getTextContent();
+  for (const rawItem of text.items) {
+    const item = rawItem as {
+      str?: string;
+      transform?: number[];
+      width?: number;
+      height?: number;
+    };
+    if (!item.str || item.str.trim().length === 0) continue;
+    hasText = true;
+    const box = textItemBox(item);
+    if (box) addBox(contentBox, box);
+  }
+
+  const operators = await page.getOperatorList();
+  let ctm = [1, 0, 0, 1, 0, 0];
+  const stack: number[][] = [];
+
+  let fillIsWhite = false;
+  const imageOps = new Set<number>([
+    OPS.paintImageXObject,
+    OPS.paintInlineImageXObject,
+    OPS.paintImageMaskXObject,
+    OPS.paintImageXObjectRepeat,
+    OPS.paintImageMaskXObjectRepeat,
+    OPS.paintSolidColorImageMask,
+    OPS.paintInlineImageXObjectGroup,
+    OPS.paintImageMaskXObjectGroup,
+  ]);
+
+  for (let index = 0; index < operators.fnArray.length; index += 1) {
+    const fn = operators.fnArray[index];
+    const args = operators.argsArray[index] ?? [];
+
+    if (fn === OPS.save) {
+      stack.push(ctm);
+      continue;
+    }
+    if (fn === OPS.restore) {
+      ctm = stack.pop() ?? [1, 0, 0, 1, 0, 0];
+      continue;
+    }
+    if (fn === OPS.transform) {
+      const matrix = args.slice(0, 6).map(Number);
+      if (matrix.length === 6 && matrix.every(Number.isFinite)) {
+        ctm = pdfjs.Util.transform(ctm, matrix);
+      }
+      continue;
+    }
+    if (fn === OPS.paintFormXObjectBegin) {
+      stack.push(ctm);
+      const matrix = Array.isArray(args[0]) ? (args[0] as unknown[]).slice(0, 6).map(Number) : null;
+      if (matrix && matrix.length === 6 && matrix.every(Number.isFinite)) {
+        ctm = pdfjs.Util.transform(ctm, matrix);
+      }
+      continue;
+    }
+    if (fn === OPS.paintFormXObjectEnd) {
+      ctm = stack.pop() ?? [1, 0, 0, 1, 0, 0];
+      continue;
+    }
+    if (fn === OPS.setFillRGBColor) {
+      fillIsWhite = colorIsWhite("rgb", args);
+      continue;
+    }
+    if (fn === OPS.setFillGray) {
+      fillIsWhite = colorIsWhite("gray", args);
+      continue;
+    }
+    if (fn === OPS.setFillCMYKColor) {
+      fillIsWhite = colorIsWhite("cmyk", args);
+      continue;
+    }
+    if (fn === OPS.setFillColor || fn === OPS.setFillColorN || fn === OPS.setFillColorSpace) {
+      fillIsWhite = false;
+      continue;
+    }
+    if (fn === OPS.setFillTransparent) {
+      fillIsWhite = false;
+      continue;
+    }
+
+    if (fn === OPS.constructPath) {
+      const minMax = readMinMax(args[2]);
+      if (!minMax) {
+        hasVector = true;
+        bboxUnknown = true;
+        continue;
+      }
+
+      const box = emptyBBox();
+      for (const [x, y] of [
+        [minMax.minX, minMax.minY],
+        [minMax.maxX, minMax.minY],
+        [minMax.minX, minMax.maxY],
+        [minMax.maxX, minMax.maxY],
+      ]) {
+        const [px, py] = applyMatrix(ctm, x, y);
+        addPoint(box, px, py);
+      }
+      const finalBox = finalizeBBox(box);
+      if (!finalBox) continue;
+
+      const width = finalBox.maxX - finalBox.minX;
+      const height = finalBox.maxY - finalBox.minY;
+      const coversPage = pageArea > 0 && (width * height) / pageArea >= BACKGROUND_COVERAGE;
+
+      // A white rectangle covering the page is a background, not content.
+      if (fillIsWhite && coversPage) continue;
+
+      hasVector = true;
+      addBox(contentBox, finalBox);
+      continue;
+    }
+
+    if (fn === OPS.shadingFill || fn === OPS.rawFillPath) {
+      hasVector = true;
+      bboxUnknown = true;
+      continue;
+    }
+
+    if (imageOps.has(fn)) {
+      hasImage = true;
+      const box = finalizeBBox(matrixBBox(ctm, 1, 1));
+      if (box) addBox(contentBox, box);
+      continue;
+    }
+  }
+
+  const bbox = bboxUnknown
+    ? { minX: viewMinX, minY: viewMinY, maxX: viewMaxX, maxY: viewMaxY }
+    : finalizeBBox(contentBox);
+
+  return {
+    blank: !hasText && !hasImage && !hasVector,
+    bbox,
+  };
+}
+
+async function analyzePdf(input: Uint8Array): Promise<PageAnalysis[]> {
+  const pdfjs = await loadPdfjs();
+  const loadingTask = pdfjs.getDocument({
+    data: new Uint8Array(input),
+    useSystemFonts: false,
+    disableFontFace: true,
+    useWorkerFetch: false,
+    verbosity: 0,
+  });
+
+  try {
+    const pdf = await loadingTask.promise;
+    const analyses: PageAnalysis[] = [];
+
+    for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
+      const page = await pdf.getPage(pageNumber);
+      analyses.push(await analyzePage(pdfjs, page as unknown as AnalyzablePage));
+      page.cleanup();
+    }
+
+    return analyses;
+  } catch {
+    throw new CleanError(
+      "processing_failed",
+      "The PDF contents could not be analyzed. The file may be damaged.",
+    );
+  } finally {
+    await loadingTask.destroy().catch(() => undefined);
+  }
+}
+
+function clampBox(box: BBox, outer: PageBox, padding: number): PageBox | null {
+  const x = Math.max(outer.x, box.minX - padding);
+  const y = Math.max(outer.y, box.minY - padding);
+  const maxX = Math.min(outer.x + outer.width, box.maxX + padding);
+  const maxY = Math.min(outer.y + outer.height, box.maxY + padding);
+
+  const width = maxX - x;
+  const height = maxY - y;
+
+  // Never create a degenerate or nearly invisible page.
+  if (width < 10 || height < 10) return null;
+
+  // If the new box is effectively the old box, there is nothing to gain.
+  if (
+    Math.abs(x - outer.x) < 0.5 &&
+    Math.abs(y - outer.y) < 0.5 &&
+    Math.abs(width - outer.width) < 0.5 &&
+    Math.abs(height - outer.height) < 0.5
+  ) {
+    return null;
+  }
+
+  return { x, y, width, height };
+}
+
+function unionBoxes(boxes: BBox[]): BBox | null {
+  if (boxes.length === 0) return null;
+  const union = emptyBBox();
+  for (const box of boxes) addBox(union, box);
+  return finalizeBBox(union);
+}
+
+export interface PdfCleanResult {
+  bytes: Uint8Array;
+  report: CleanReport;
+}
+
+export async function cleanPdf(input: Uint8Array, options: PdfOptions): Promise<PdfCleanResult> {
+  let document: PDFDocument;
+  try {
+    document = await PDFDocument.load(input);
+  } catch (error) {
+    if (error instanceof EncryptedPDFError) {
+      throw new CleanError(
+        "encrypted_file",
+        "This PDF is password-protected. Remove the password and try again.",
+      );
+    }
+    throw new CleanError("invalid_file", "This PDF is corrupted or could not be read.");
+  }
+
+  const pagesBefore = document.getPageCount();
+
+  if (pagesBefore === 0) {
+    throw new CleanError("invalid_file", "This PDF has no pages.");
+  }
+  if (pagesBefore > LIMITS.maxPdfPages) {
+    throw new CleanError(
+      "invalid_file",
+      `PDFs must have ${LIMITS.maxPdfPages} pages or fewer.`,
+    );
+  }
+
+  const needsAnalysis = options.removeBlankPages || options.cropWhitespace;
+
+  if (!needsAnalysis) {
+    return {
+      bytes: input,
+      report: {
+        format: "pdf",
+        bytesBefore: input.length,
+        bytesAfter: input.length,
+        pagesBefore,
+        pagesAfter: pagesBefore,
+        spacesCollapsed: 0,
+        spacesTrimmed: 0,
+        emptyParagraphsRemoved: 0,
+        pageBreaksRemoved: 0,
+        blankPagesRemoved: 0,
+        croppedPages: 0,
+        changed: false,
+      },
+    };
+  }
+
+  const analyses = await analyzePdf(input);
+
+  const blankIndexes: number[] = [];
+  if (options.removeBlankPages) {
+    analyses.forEach((analysis, index) => {
+      if (analysis.blank) blankIndexes.push(index);
+    });
+  }
+
+  // Keep at least one page. A fully blank file is already clean.
+  const removable = blankIndexes.length === analyses.length ? [] : blankIndexes;
+
+  for (let index = removable.length - 1; index >= 0; index -= 1) {
+    document.removePage(removable[index]);
+  }
+
+  const survivors = analyses
+    .map((analysis, index) => ({ analysis, index }))
+    .filter((entry) => !removable.includes(entry.index));
+
+  let croppedPages = 0;
+
+  if (options.cropWhitespace) {
+    const uniformBox = options.uniformCrop
+      ? unionBoxes(
+          survivors
+            .map((entry) => entry.analysis.bbox)
+            .filter((box): box is BBox => box !== null),
+        )
+      : null;
+
+    survivors.forEach((entry, newIndex) => {
+      const page = document.getPage(newIndex);
+      const outer = page.getCropBox();
+      const source = uniformBox ?? entry.analysis.bbox;
+      if (!source) return;
+
+      const cropped = clampBox(source, outer, options.cropPadding);
+      if (!cropped) return;
+
+      page.setCropBox(cropped.x, cropped.y, cropped.width, cropped.height);
+      croppedPages += 1;
+    });
+  }
+
+  const pagesAfter = document.getPageCount();
+  const blankPagesRemoved = removable.length;
+  const changed = blankPagesRemoved > 0 || croppedPages > 0;
+
+  let output: Uint8Array = input;
+  if (changed) {
+    try {
+      output = await document.save({ useObjectStreams: true });
+    } catch {
+      throw new CleanError("processing_failed", "The cleaned PDF could not be created.");
+    }
+  }
+
+  return {
+    bytes: output,
+    report: {
+      format: "pdf",
+      bytesBefore: input.length,
+      bytesAfter: output.length,
+      pagesBefore,
+      pagesAfter,
+      spacesCollapsed: 0,
+      spacesTrimmed: 0,
+      emptyParagraphsRemoved: 0,
+      pageBreaksRemoved: 0,
+      blankPagesRemoved,
+      croppedPages,
+      changed,
+    },
+  };
+}
