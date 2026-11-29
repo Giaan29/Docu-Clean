@@ -521,6 +521,34 @@ export async function cleanDocx(
     }
   }
 
+  const changed =
+    stats.spacesCollapsed > 0 ||
+    stats.spacesTrimmed > 0 ||
+    stats.emptyParagraphsRemoved > 0 ||
+    stats.pageBreaksRemoved > 0;
+
+  // If nothing changed, hand back the original archive byte-for-byte. Re-zipping
+  // an unchanged document can reorder or reformat XML for no benefit.
+  if (!changed) {
+    return {
+      bytes: input,
+      report: {
+        format: "docx",
+        bytesBefore: input.length,
+        bytesAfter: input.length,
+        pagesBefore: null,
+        pagesAfter: null,
+        spacesCollapsed: 0,
+        spacesTrimmed: 0,
+        emptyParagraphsRemoved: 0,
+        pageBreaksRemoved: 0,
+        blankPagesRemoved: 0,
+        croppedPages: 0,
+        changed: false,
+      },
+    };
+  }
+
   let outputXml: string;
   try {
     outputXml = builder.build(parsed);
@@ -541,12 +569,6 @@ export async function cleanDocx(
   } catch {
     throw new CleanError("processing_failed", "The cleaned document could not be created.");
   }
-
-  const changed =
-    stats.spacesCollapsed > 0 ||
-    stats.spacesTrimmed > 0 ||
-    stats.emptyParagraphsRemoved > 0 ||
-    stats.pageBreaksRemoved > 0;
 
   return {
     bytes: output,

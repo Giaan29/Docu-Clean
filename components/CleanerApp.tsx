@@ -116,28 +116,39 @@ export function CleanerApp() {
     invalidateResult();
   }
 
+  /** Drop the current selection so a rejected file never leaves a stale one behind. */
+  function rejectFile(message: string) {
+    setFile(null);
+    setFormat(null);
+    setStatus("idle");
+    setReport(null);
+    setResult(null);
+    setProcessError(null);
+    setFileError(message);
+  }
+
   async function handleFile(selected: File) {
     setFileError(null);
     setProcessError(null);
 
     if (isDocm(selected.name)) {
-      setFileError("Macro-enabled Word documents (.docm) are not supported.");
+      rejectFile("Macro-enabled Word documents (.docm) are not supported.");
       return;
     }
 
     const nextFormat = formatFromFilename(selected.name);
     if (!nextFormat) {
-      setFileError("Only .docx and .pdf files are supported.");
+      rejectFile("Only .docx and .pdf files are supported.");
       return;
     }
 
     if (selected.size === 0) {
-      setFileError("That file is empty.");
+      rejectFile("That file is empty.");
       return;
     }
 
     if (selected.size > LIMITS.maxFileBytes) {
-      setFileError(`Files must be ${maxFileLabel()} or smaller.`);
+      rejectFile(`Files must be ${maxFileLabel()} or smaller.`);
       return;
     }
 
@@ -145,16 +156,16 @@ export function CleanerApp() {
     try {
       head = new Uint8Array(await selected.slice(0, 8).arrayBuffer());
     } catch {
-      setFileError("That file could not be read.");
+      rejectFile("That file could not be read.");
       return;
     }
 
     if (nextFormat === "pdf" && !startsWith(head, PDF_MAGIC)) {
-      setFileError("This file is not a valid PDF.");
+      rejectFile("This file is not a valid PDF.");
       return;
     }
     if (nextFormat === "docx" && !startsWith(head, ZIP_MAGIC)) {
-      setFileError("This file is not a valid .docx document.");
+      rejectFile("This file is not a valid .docx document.");
       return;
     }
 

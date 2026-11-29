@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { POST } from "@/app/api/clean/route";
+import { POST, maxDuration } from "@/app/api/clean/route";
 import { DEFAULT_DOCX_OPTIONS, DEFAULT_PDF_OPTIONS } from "@/lib/engine/types";
 import { MIME_BY_FORMAT, LIMITS } from "@/lib/limits";
 import { resetRateLimit } from "@/lib/rate-limit";
@@ -32,6 +32,10 @@ afterEach(() => {
 });
 
 describe("POST /api/clean", () => {
+  it("keeps the route duration in sync with the shared limits", () => {
+    expect(maxDuration).toBe(LIMITS.maxDurationSeconds);
+  });
+
   it("cleans a DOCX and returns the report header", async () => {
     resetRateLimit();
     const bytes = await fixture("double-spaces.docx");

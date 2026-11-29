@@ -202,6 +202,21 @@ async function analyzePage(pdfjs: PdfjsModule, page: AnalyzablePage): Promise<Pa
     OPS.paintImageMaskXObjectGroup,
   ]);
 
+  // `constructPath` carries the paint operator in its first argument. Paths
+  // used only for clipping (or left unpainted) must not count as visible
+  // content, or a blank page with a clip region would look non-blank.
+  const pathPaintOps = new Set<number>([
+    OPS.stroke,
+    OPS.closeStroke,
+    OPS.fill,
+    OPS.eoFill,
+    OPS.fillStroke,
+    OPS.eoFillStroke,
+    OPS.closeFillStroke,
+    OPS.closeEOFillStroke,
+  ]);
+  const fillOnlyOps = new Set<number>([OPS.fill, OPS.eoFill]);
+
   for (let index = 0; index < operators.fnArray.length; index += 1) {
     const fn = operators.fnArray[index];
     const args = operators.argsArray[index] ?? [];
@@ -255,6 +270,9 @@ async function analyzePage(pdfjs: PdfjsModule, page: AnalyzablePage): Promise<Pa
     }
 
     if (fn === OPS.constructPath) {
+      const paintOp = Number(args[0]);
+      if (!pathPaintOps.has(paintOp)) continue;
+
       const minMax = readMinMax(args[2]);
       if (!minMax) {
         hasVector = true;
@@ -280,7 +298,7 @@ async function analyzePage(pdfjs: PdfjsModule, page: AnalyzablePage): Promise<Pa
       const coversPage = pageArea > 0 && (width * height) / pageArea >= BACKGROUND_COVERAGE;
 
       // A white rectangle covering the page is a background, not content.
-      if (fillIsWhite && coversPage) continue;
+      if (fillOnlyOps.has(paintOp) && fillIsWhite && coversPage) continue;
 
       hasVector = true;
       addBox(contentBox, finalBox);

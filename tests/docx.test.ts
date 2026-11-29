@@ -180,6 +180,24 @@ describe("DOCX engine: safety", () => {
 
     expect(result.report.emptyParagraphsRemoved).toBe(0);
     expect(result.report.changed).toBe(false);
+    expect(Buffer.from(result.bytes).equals(Buffer.from(input))).toBe(true);
+  });
+
+  it("returns the original archive byte-for-byte when nothing changed", async () => {
+    const input = await fixture("double-spaces.docx");
+    const result = await cleanDocx(input, {
+      ...BASE,
+      collapseSpaces: false,
+      trimParagraphEdges: false,
+      removeEmptyParagraphs: false,
+      removeTrailingBlankContent: false,
+      removeManualPageBreaks: false,
+      maxConsecutiveBlankLines: 2,
+    });
+
+    expect(result.report.changed).toBe(false);
+    expect(result.report.bytesAfter).toBe(input.length);
+    expect(Buffer.from(result.bytes).equals(Buffer.from(input))).toBe(true);
   });
 });
 

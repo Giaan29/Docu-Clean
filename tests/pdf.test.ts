@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { PDFDocument, StandardFonts, rgb } from "@cantoo/pdf-lib";
+import {
+  PDFDocument,
+  StandardFonts,
+  clip,
+  closePath,
+  endPath,
+  lineTo,
+  moveTo,
+  popGraphicsState,
+  pushGraphicsState,
+  rgb,
+} from "@cantoo/pdf-lib";
 import { cleanPdf } from "@/lib/engine/pdf";
 import { DEFAULT_PDF_OPTIONS, type PdfOptions } from "@/lib/engine/types";
 import { fixture } from "./helpers";
@@ -71,6 +82,34 @@ describe("PDF engine: blank pages", () => {
 
     expect(result.report.blankPagesRemoved).toBe(1);
     expect(result.report.pagesAfter).toBe(1);
+  });
+
+  it("ignores a path that is only used for clipping", async () => {
+    const document = await PDFDocument.create();
+    const font = await document.embedFont(StandardFonts.Helvetica);
+
+    // A clipping path paints nothing; the page is still blank.
+    const clipped = document.addPage([400, 600]);
+    clipped.pushOperators(
+      pushGraphicsState(),
+      moveTo(50, 50),
+      lineTo(350, 50),
+      lineTo(350, 550),
+      lineTo(50, 550),
+      closePath(),
+      clip(),
+      endPath(),
+      popGraphicsState(),
+    );
+
+    const content = document.addPage([400, 600]);
+    content.drawText("Content", { x: 100, y: 500, size: 14, font });
+
+    const result = await cleanPdf(await document.save(), BASE);
+
+    expect(result.report.blankPagesRemoved).toBe(1);
+    expect(result.report.pagesAfter).toBe(1);
+    expect(result.report.changed).toBe(true);
   });
 
   it("does not remove every page when the whole file is blank", async () => {
