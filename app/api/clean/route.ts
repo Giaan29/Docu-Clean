@@ -5,12 +5,7 @@ import { cleanDocx } from "@/lib/engine/docx";
 import { cleanPdf } from "@/lib/engine/pdf";
 import { CleanError, isCleanError, type CleanFormat } from "@/lib/engine/types";
 import { parseDocxOptions, parsePdfOptions } from "@/lib/options";
-import {
-  assertAllowedMime,
-  assertFileSize,
-  assertMagic,
-  assertSupportedFilename,
-} from "@/lib/validate";
+import { assertFileSize, assertMagic, assertSupportedFilename } from "@/lib/validate";
 
 export const runtime = "nodejs";
 // Must be a literal so Next.js can statically read the route segment config.
@@ -62,8 +57,12 @@ export async function POST(request: Request): Promise<Response> {
 
     format = assertSupportedFilename(file.name);
     assertFileSize(size);
-    assertAllowedMime(file.type, format);
 
+    // The MIME type is not trusted: operating systems and office suites
+    // register their own types (for example `application/wps-office.docx` on
+    // Fedora/Windows with WPS Office), so a whitelist rejects valid files on
+    // some machines. The extension and the content checks below are the real
+    // gate, and they work the same on every OS.
     const bytes = new Uint8Array(await file.arrayBuffer());
     assertMagic(bytes, format);
 

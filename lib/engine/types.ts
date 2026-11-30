@@ -35,6 +35,12 @@ export interface CleanReport {
   pageBreaksRemoved: number;
   blankPagesRemoved: number;
   croppedPages: number;
+  /**
+   * True when the PDF content analysis could not run (for example a malformed
+   * or unsupported content stream). Blank-page removal and cropping are skipped
+   * instead of failing the whole request, and the file is returned unchanged.
+   */
+  analysisSkipped: boolean;
   /** False when the file was already clean and nothing was changed. */
   changed: boolean;
 }

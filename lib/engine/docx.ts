@@ -544,6 +544,7 @@ export async function cleanDocx(
         pageBreaksRemoved: 0,
         blankPagesRemoved: 0,
         croppedPages: 0,
+        analysisSkipped: false,
         changed: false,
       },
     };
@@ -584,6 +585,7 @@ export async function cleanDocx(
       pageBreaksRemoved: stats.pageBreaksRemoved,
       blankPagesRemoved: 0,
       croppedPages: 0,
+      analysisSkipped: false,
       changed,
     },
   };

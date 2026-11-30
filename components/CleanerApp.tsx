@@ -56,7 +56,12 @@ function alreadyCleanMessage(
   format: CleanFormat,
   docxOptions: DocxOptions,
   pdfOptions: PdfOptions,
+  report: CleanReport,
 ): string {
+  if (report.analysisSkipped) {
+    return "This PDF could not be analyzed, so blank pages and page margins were left untouched.";
+  }
+
   if (format === "docx") {
     const checks: string[] = [];
     if (docxOptions.collapseSpaces || docxOptions.trimParagraphEdges) checks.push("repeated spaces");
@@ -264,8 +269,9 @@ export function CleanerApp() {
         return (
           <AlreadyCleanState
             file={file}
-            message={alreadyCleanMessage(format, docxOptions, pdfOptions)}
+            message={alreadyCleanMessage(format, docxOptions, pdfOptions, report)}
             onClear={handleClear}
+            title={report.analysisSkipped ? "Could not analyze this PDF" : "Already clean"}
           />
         );
       }
@@ -388,13 +394,14 @@ interface AlreadyCleanStateProps {
   file: File;
   message: string;
   onClear: () => void;
+  title: string;
 }
 
-function AlreadyCleanState({ file, message, onClear }: AlreadyCleanStateProps) {
+function AlreadyCleanState({ file, message, onClear, title }: AlreadyCleanStateProps) {
   return (
     <div className="state state--clean">
       <Icon className="state__icon" icon={Check} size={20} />
-      <h3>Already clean</h3>
+      <h3>{title}</h3>
       <p>{message}</p>
       <p className="state__meta">
         {file.name} / {formatBytes(file.size)}

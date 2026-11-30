@@ -216,4 +216,16 @@ describe("PDF engine: rejection", () => {
       code: "invalid_file",
     });
   });
+
+  it("rejects a PDF with a damaged page tree as an invalid file", async () => {
+    // pdf-lib loads this lazily; the page tree only fails when pages are read.
+    const bytes = new TextEncoder().encode(
+      "%PDF-1.4\n1 0 obj\n<<\n/Type /Catalog\n>>\ntrailer\n<<\n/Root 1 0 R\n>>\n",
+    );
+
+    await expect(cleanPdf(bytes, BASE)).rejects.toMatchObject({
+      code: "invalid_file",
+      status: 400,
+    });
+  });
 });

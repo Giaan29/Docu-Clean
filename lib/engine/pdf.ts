@@ -329,32 +329,56 @@ async function analyzePage(pdfjs: PdfjsModule, page: AnalyzablePage): Promise<Pa
   };
 }
 
-async function analyzePdf(input: Uint8Array): Promise<PageAnalysis[]> {
-  const pdfjs = await loadPdfjs();
-  const loadingTask = pdfjs.getDocument({
-    data: new Uint8Array(input),
-    useSystemFonts: false,
-    disableFontFace: true,
-    useWorkerFetch: false,
-    verbosity: 0,
-  });
+function logAnalysisFailure(error: unknown): void {
+  // Log the error class only: never file names or document content.
+  const reason = error instanceof Error ? error.name : "UnknownError";
+  console.warn(JSON.stringify({ event: "pdf_analysis_failed", reason }));
+}
+
+/**
+ * Read-only analysis for blank-page removal and cropping. Returns `null` when
+ * the document cannot be analyzed at all; callers must then skip those two
+ * features rather than reject an otherwise cleanable PDF.
+ *
+ * A single page that fails to parse is treated as non-blank with no known
+ * bounding box, so the rest of the document is still processed.
+ */
+async function analyzePdf(input: Uint8Array): Promise<PageAnalysis[] | null> {
+  let pdfjs: PdfjsModule;
+  let loadingTask: ReturnType<PdfjsModule["getDocument"]>;
+  try {
+    pdfjs = await loadPdfjs();
+    loadingTask = pdfjs.getDocument({
+      data: new Uint8Array(input),
+      useSystemFonts: false,
+      disableFontFace: true,
+      useWorkerFetch: false,
+      verbosity: 0,
+    });
+  } catch (error) {
+    logAnalysisFailure(error);
+    return null;
+  }
 
   try {
     const pdf = await loadingTask.promise;
     const analyses: PageAnalysis[] = [];
 
     for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
-      const page = await pdf.getPage(pageNumber);
-      analyses.push(await analyzePage(pdfjs, page as unknown as AnalyzablePage));
-      page.cleanup();
+      try {
+        const page = await pdf.getPage(pageNumber);
+        analyses.push(await analyzePage(pdfjs, page as unknown as AnalyzablePage));
+        page.cleanup();
+      } catch (error) {
+        logAnalysisFailure(error);
+        analyses.push({ blank: false, bbox: null });
+      }
     }
 
     return analyses;
-  } catch {
-    throw new CleanError(
-      "processing_failed",
-      "The PDF contents could not be analyzed. The file may be damaged.",
-    );
+  } catch (error) {
+    logAnalysisFailure(error);
+    return null;
   } finally {
     await loadingTask.destroy().catch(() => undefined);
   }
@@ -411,7 +435,14 @@ export async function cleanPdf(input: Uint8Array, options: PdfOptions): Promise<
     throw new CleanError("invalid_file", "This PDF is corrupted or could not be read.");
   }
 
-  const pagesBefore = document.getPageCount();
+  // pdf-lib parses lazily, so a damaged page tree can only fail once the pages
+  // are actually read. Treat that as an invalid file, not a server error.
+  let pagesBefore: number;
+  try {
+    pagesBefore = document.getPageCount();
+  } catch {
+    throw new CleanError("invalid_file", "This PDF is corrupted or could not be read.");
+  }
 
   if (pagesBefore === 0) {
     throw new CleanError("invalid_file", "This PDF has no pages.");
@@ -440,12 +471,36 @@ export async function cleanPdf(input: Uint8Array, options: PdfOptions): Promise<
         pageBreaksRemoved: 0,
         blankPagesRemoved: 0,
         croppedPages: 0,
+        analysisSkipped: false,
         changed: false,
       },
     };
   }
 
   const analyses = await analyzePdf(input);
+
+  // Analysis is only needed for optional features. If pdfjs cannot read the
+  // document, return the original bytes untouched instead of failing.
+  if (!analyses) {
+    return {
+      bytes: input,
+      report: {
+        format: "pdf",
+        bytesBefore: input.length,
+        bytesAfter: input.length,
+        pagesBefore,
+        pagesAfter: pagesBefore,
+        spacesCollapsed: 0,
+        spacesTrimmed: 0,
+        emptyParagraphsRemoved: 0,
+        pageBreaksRemoved: 0,
+        blankPagesRemoved: 0,
+        croppedPages: 0,
+        analysisSkipped: true,
+        changed: false,
+      },
+    };
+  }
 
   const blankIndexes: number[] = [];
   if (options.removeBlankPages) {
@@ -477,16 +532,20 @@ export async function cleanPdf(input: Uint8Array, options: PdfOptions): Promise<
       : null;
 
     survivors.forEach((entry, newIndex) => {
-      const page = document.getPage(newIndex);
-      const outer = page.getCropBox();
       const source = uniformBox ?? entry.analysis.bbox;
       if (!source) return;
 
-      const cropped = clampBox(source, outer, options.cropPadding);
-      if (!cropped) return;
+      try {
+        const page = document.getPage(newIndex);
+        const outer = page.getCropBox();
+        const cropped = clampBox(source, outer, options.cropPadding);
+        if (!cropped) return;
 
-      page.setCropBox(cropped.x, cropped.y, cropped.width, cropped.height);
-      croppedPages += 1;
+        page.setCropBox(cropped.x, cropped.y, cropped.width, cropped.height);
+        croppedPages += 1;
+      } catch {
+        // Leave a page with an unreadable box untouched.
+      }
     });
   }
 
@@ -517,6 +576,7 @@ export async function cleanPdf(input: Uint8Array, options: PdfOptions): Promise<
       pageBreaksRemoved: 0,
       blankPagesRemoved,
       croppedPages,
+      analysisSkipped: false,
       changed,
     },
   };

@@ -30,6 +30,10 @@ PDF pages are fixed layout. The cleaner does not reflow text or remove spaces be
 words, and the interface says so next to the options. Cropping changes only the CropBox,
 so the original content is never deleted.
 
+If a PDF's contents cannot be analyzed, the file is returned unchanged with a notice
+instead of failing the request. A single unreadable page is treated as non-blank so the
+rest of the document is still processed.
+
 Word page counts are not shown in the report because true pagination depends on the app
 that opens the file. The report shows spaces, paragraphs, page breaks, and file size
 instead.
@@ -60,7 +64,8 @@ document text, and file bytes are never logged.
 
 ## Validation
 
-- The extension and MIME type are checked, then the real content:
+- The extension is checked, then the real content (the browser MIME type is not
+  trusted, because Linux/Windows office suites such as WPS register their own types):
   - PDF must start with `%PDF-`.
   - DOCX must be a zip containing `[Content_Types].xml` and `word/document.xml`.
 - `.docm` files and DOCX archives containing `vbaProject.bin` are rejected.
@@ -113,6 +118,7 @@ Report shape:
   "pageBreaksRemoved": 2,
   "blankPagesRemoved": 0,
   "croppedPages": 0,
+  "analysisSkipped": false,
   "changed": true
 }
 ```

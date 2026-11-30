@@ -10,7 +10,6 @@ import {
 import { LIMITS } from "@/lib/limits";
 import { checkRateLimit, resetRateLimit } from "@/lib/rate-limit";
 import {
-  assertAllowedMime,
   assertFileSize,
   assertMagic,
   assertSupportedFilename,
@@ -54,14 +53,6 @@ describe("validation", () => {
       expect.objectContaining({ code: "unsupported_format" }),
     );
     expect(() => assertSupportedFilename("a.txt")).toThrowError(
-      expect.objectContaining({ code: "unsupported_format" }),
-    );
-  });
-
-  it("rejects obvious MIME mismatches but tolerates generic types", () => {
-    expect(() => assertAllowedMime("", "docx")).not.toThrow();
-    expect(() => assertAllowedMime("application/octet-stream", "pdf")).not.toThrow();
-    expect(() => assertAllowedMime("image/png", "docx")).toThrowError(
       expect.objectContaining({ code: "unsupported_format" }),
     );
   });

@@ -1,23 +1,6 @@
-import { LIMITS, MIME_BY_FORMAT } from "./limits";
+import { LIMITS } from "./limits";
 import { formatFromFilename, isDocm } from "./filename";
 import { CleanError, type CleanFormat } from "./engine/types";
-
-const ALLOWED_MIME: Record<CleanFormat, ReadonlySet<string>> = {
-  docx: new Set([
-    MIME_BY_FORMAT.docx,
-    "application/msword",
-    "application/octet-stream",
-    "binary/octet-stream",
-    "application/zip",
-    "application/x-zip-compressed",
-  ]),
-  pdf: new Set([
-    MIME_BY_FORMAT.pdf,
-    "application/x-pdf",
-    "application/octet-stream",
-    "binary/octet-stream",
-  ]),
-};
 
 const PDF_MAGIC = [0x25, 0x50, 0x44, 0x46, 0x2d]; // %PDF-
 const ZIP_MAGIC = [0x50, 0x4b, 0x03, 0x04]; // PK..
@@ -44,21 +27,6 @@ export function assertSupportedFilename(filename: string): CleanFormat {
     throw new CleanError("unsupported_format", "Only .docx and .pdf files are supported.");
   }
   return format;
-}
-
-export function assertAllowedMime(mime: string, format: CleanFormat): void {
-  // Some browsers and proxies omit the MIME type. The magic-byte check still
-  // protects the server in that case.
-  if (!mime) return;
-
-  if (!ALLOWED_MIME[format].has(mime.toLowerCase())) {
-    throw new CleanError(
-      "unsupported_format",
-      format === "docx"
-        ? "This file does not look like a Word document."
-        : "This file does not look like a PDF.",
-    );
-  }
 }
 
 export function assertFileSize(size: number): void {

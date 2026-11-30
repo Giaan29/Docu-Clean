@@ -69,6 +69,19 @@ describe("POST /api/clean", () => {
     expect(output[1]).toBe(0x4b);
   });
 
+  it("accepts the OS-provided MIME type used by WPS Office on Linux", async () => {
+    resetRateLimit();
+    const bytes = await fixture("double-spaces.docx");
+    // Fedora/Windows with WPS Office report this type from the system MIME
+    // database, which the browser sends verbatim.
+    const file = new File([bytes], "report.docx", { type: "application/wps-office.docx" });
+
+    const response = await POST(formRequest(makeForm(file)));
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe(MIME_BY_FORMAT.docx);
+  });
+
   it("cleans a PDF and returns page counts", async () => {
     resetRateLimit();
     const bytes = await fixture("blank-page.pdf");
