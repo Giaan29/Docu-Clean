@@ -11,6 +11,8 @@ Word documents (`.docx`):
 - Collapse repeated spaces.
 - Trim leading and trailing spaces in each paragraph.
 - Remove empty paragraphs.
+- Remove blank lines made with `w:br`/`w:cr` line breaks, including leading and trailing
+  blanks inside a paragraph.
 - Limit consecutive blank paragraphs to 0, 1, or 2.
 - Remove manual page breaks and page-break-before settings.
 - Strip trailing blank content that pushes text onto an extra last page.
@@ -21,10 +23,11 @@ space-collapsed; their structure and empty cells are preserved.
 
 PDF files:
 
-- Remove blank pages. A page is blank when it has no text, no images, and no visible
-  vector marks.
-- Crop outer whitespace by tightening the page CropBox, with configurable padding and an
-  optional uniform crop across all pages.
+- Remove blank pages. Each page is rendered to a small offscreen canvas and measured, so
+  blank scanned pages, full-page white images, and pages that only contain a page number,
+  header, or footer are detected. A page with a real line of body text is kept.
+- Crop outer whitespace by tightening the page CropBox around the rendered ink, with
+  configurable padding and an optional uniform crop across all pages.
 
 PDF pages are fixed layout. The cleaner does not reflow text or remove spaces between
 words, and the interface says so next to the options. Cropping changes only the CropBox,
@@ -115,6 +118,7 @@ Report shape:
   "spacesCollapsed": 214,
   "spacesTrimmed": 12,
   "emptyParagraphsRemoved": 37,
+  "blankLinesRemoved": 8,
   "pageBreaksRemoved": 2,
   "blankPagesRemoved": 0,
   "croppedPages": 0,
@@ -132,6 +136,10 @@ or newer is needed by `pdfjs-dist` if you are running a newer local version.
 npm install
 npm run dev
 ```
+
+`@napi-rs/canvas` installs a prebuilt native binary for your platform. If it cannot be
+loaded, PDF cleaning still works and falls back to text/drawing analysis, but scanned
+blank pages may not be detected.
 
 Open `http://localhost:3000`.
 

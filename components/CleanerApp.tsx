@@ -66,6 +66,9 @@ function alreadyCleanMessage(
     const checks: string[] = [];
     if (docxOptions.collapseSpaces || docxOptions.trimParagraphEdges) checks.push("repeated spaces");
     if (docxOptions.removeEmptyParagraphs) checks.push("empty paragraphs");
+    if (docxOptions.removeEmptyParagraphs || docxOptions.removeTrailingBlankContent) {
+      checks.push("blank lines");
+    }
     if (docxOptions.removeManualPageBreaks) checks.push("manual page breaks");
     if (docxOptions.removeTrailingBlankContent) checks.push("trailing blank content");
     return checks.length > 0
@@ -221,15 +224,13 @@ export function CleanerApp() {
         return;
       }
 
-      if (nextReport.changed) {
-        const blob = await response.blob();
-        const filename =
-          filenameFromContentDisposition(response.headers.get("Content-Disposition")) ??
-          cleanedFilename(file.name, format);
-        setResult({ url: URL.createObjectURL(blob), filename });
-      } else {
-        await response.body?.cancel();
-      }
+      // Read the body even when nothing changed: the server always returns the
+      // document, and the user should be able to save it either way.
+      const blob = await response.blob();
+      const filename =
+        filenameFromContentDisposition(response.headers.get("Content-Disposition")) ??
+        cleanedFilename(file.name, format);
+      setResult({ url: URL.createObjectURL(blob), filename });
 
       setReport(nextReport);
       setStatus("done");
@@ -271,6 +272,7 @@ export function CleanerApp() {
             file={file}
             message={alreadyCleanMessage(format, docxOptions, pdfOptions, report)}
             onClear={handleClear}
+            result={result}
             title={report.analysisSkipped ? "Could not analyze this PDF" : "Already clean"}
           />
         );
@@ -394,10 +396,11 @@ interface AlreadyCleanStateProps {
   file: File;
   message: string;
   onClear: () => void;
+  result: ResultState | null;
   title: string;
 }
 
-function AlreadyCleanState({ file, message, onClear, title }: AlreadyCleanStateProps) {
+function AlreadyCleanState({ file, message, onClear, result, title }: AlreadyCleanStateProps) {
   return (
     <div className="state state--clean">
       <Icon className="state__icon" icon={Check} size={20} />
@@ -407,6 +410,16 @@ function AlreadyCleanState({ file, message, onClear, title }: AlreadyCleanStateP
         {file.name} / {formatBytes(file.size)}
       </p>
       <div className="result__actions">
+        {result ? (
+          <a
+            className="button button--primary"
+            download={result.filename}
+            href={result.url}
+          >
+            <Icon icon={Download} size={20} />
+            Download file
+          </a>
+        ) : null}
         <button className="button button--ghost" onClick={onClear} type="button">
           Clear
         </button>

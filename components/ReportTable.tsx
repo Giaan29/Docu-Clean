@@ -16,6 +16,7 @@ export function ReportTable({ report }: ReportTableProps) {
     : [
         { label: "Spaces removed", value: totalSpacesRemoved(report) },
         { label: "Empty paragraphs removed", value: report.emptyParagraphsRemoved },
+        { label: "Blank lines removed", value: report.blankLinesRemoved },
         { label: "Manual page breaks removed", value: report.pageBreaksRemoved },
       ];
 

@@ -32,6 +32,8 @@ export interface CleanReport {
   spacesCollapsed: number;
   spacesTrimmed: number;
   emptyParagraphsRemoved: number;
+  /** Blank lines created by `w:br`/`w:cr` line breaks, not whole paragraphs. */
+  blankLinesRemoved: number;
   pageBreaksRemoved: number;
   blankPagesRemoved: number;
   croppedPages: number;

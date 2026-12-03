@@ -6,11 +6,17 @@ import { CleanError, type CleanReport, type PdfOptions } from "./types";
  * PDF cleaning engine.
  *
  * pdf-lib handles page removal, CropBox changes, and saving. pdfjs-dist is used
- * only for read-only content analysis: text, image, and vector operators, plus
- * their bounding boxes. No PDF content is rewritten beyond the CropBox.
+ * only for read-only content analysis: the page is rendered to a small
+ * offscreen canvas, then the ink coverage and ink bounding box are measured.
+ * That catches blank scanned pages, pages that only contain a page number or a
+ * full-page white background, and it gives accurate margins for cropping.
  *
- * Deliberately free of Next.js and Node-only imports so it can later run in
- * the browser (see section 4.4 of project_overview.md).
+ * When a canvas is unavailable (for example `@napi-rs/canvas` was not
+ * installed), the engine falls back to reading text and drawing operators.
+ * No PDF content is rewritten beyond the CropBox.
+ *
+ * Free of Next.js imports so it can later run in the browser; the canvas and
+ * pdfjs modules are loaded dynamically and are optional.
  */
 
 type PdfjsModule = typeof import("pdfjs-dist/legacy/build/pdf.mjs");
@@ -20,6 +26,33 @@ let pdfjsPromise: Promise<PdfjsModule> | null = null;
 function loadPdfjs(): Promise<PdfjsModule> {
   pdfjsPromise ??= import("pdfjs-dist/legacy/build/pdf.mjs");
   return pdfjsPromise;
+}
+
+interface CanvasContext2D {
+  fillStyle: string;
+  fillRect: (x: number, y: number, width: number, height: number) => void;
+  getImageData: (
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+  ) => { data: ArrayLike<number> };
+}
+
+interface CanvasModule {
+  createCanvas: (width: number, height: number) => {
+    getContext: (kind: "2d") => CanvasContext2D | null;
+  };
+}
+
+let canvasPromise: Promise<CanvasModule | null> | null = null;
+
+/** Rendering is optional: without a canvas the operator fallback is used. */
+function loadCanvas(): Promise<CanvasModule | null> {
+  canvasPromise ??= import("@napi-rs/canvas")
+    .then((module) => module as unknown as CanvasModule)
+    .catch(() => null);
+  return canvasPromise;
 }
 
 interface BBox {
@@ -41,15 +74,47 @@ interface PageBox {
   height: number;
 }
 
+interface AnalyzableViewport {
+  width: number;
+  height: number;
+  convertToPdfPoint: (x: number, y: number) => number[];
+}
+
 interface AnalyzablePage {
   view: number[];
   getTextContent: () => Promise<{ items: unknown[] }>;
   getOperatorList: () => Promise<{ fnArray: number[]; argsArray: unknown[][] }>;
+  getViewport: (params: { scale: number }) => AnalyzableViewport;
+  render: (params: {
+    canvasContext: CanvasContext2D;
+    viewport: AnalyzableViewport;
+    background: string;
+  }) => { promise: Promise<void> };
   cleanup: () => void;
 }
 
 const WHITE_THRESHOLD = 0.98;
 const BACKGROUND_COVERAGE = 0.9;
+
+/**
+ * A page is considered visually blank when less than 0.15% of its rendered
+ * surface is inked. That covers pages with only a page number, a faint scan
+ * edge, or a full-page white image, while keeping a page with a real line of
+ * text. The text guard protects against a font that fails to render: if the
+ * page has a meaningful amount of extractable text it is never treated as
+ * blank, even if the rendered pixels look empty.
+ */
+const RENDER_SCALE = 0.5;
+/** Cap the longest rendered side so very large pages stay cheap to scan. */
+const MAX_RENDER_SIDE = 1600;
+const INK_CHANNEL_THRESHOLD = 245;
+const BLANK_INK_RATIO = 0.001;
+/** Text inside this band around the page edge is a header, footer, or number. */
+const MARGIN_BAND_POINTS = 54;
+/** Larger text in the margin is probably a heading, not page furniture. */
+const MAX_PAGE_FURNITURE_TEXT_HEIGHT = 14;
+/** More text than this on a page means it is content, even if it did not render. */
+const BLANK_TEXT_CHAR_LIMIT = 120;
 
 function emptyBBox(): BBox {
   return { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
@@ -161,7 +226,11 @@ function colorIsWhite(kind: "rgb" | "gray" | "cmyk", args: unknown[]): boolean {
   return channels.every((channel) => channel <= 1 - WHITE_THRESHOLD);
 }
 
-async function analyzePage(pdfjs: PdfjsModule, page: AnalyzablePage): Promise<PageAnalysis> {
+async function analyzeOperators(
+  pdfjs: PdfjsModule,
+  page: AnalyzablePage,
+  text: { items: unknown[] },
+): Promise<PageAnalysis> {
   const { OPS } = pdfjs;
   const [viewMinX, viewMinY, viewMaxX, viewMaxY] = page.view;
   const pageArea = Math.max(0, (viewMaxX - viewMinX) * (viewMaxY - viewMinY));
@@ -172,7 +241,6 @@ async function analyzePage(pdfjs: PdfjsModule, page: AnalyzablePage): Promise<Pa
   let hasVector = false;
   let bboxUnknown = false;
 
-  const text = await page.getTextContent();
   for (const rawItem of text.items) {
     const item = rawItem as {
       str?: string;
@@ -329,6 +397,178 @@ async function analyzePage(pdfjs: PdfjsModule, page: AnalyzablePage): Promise<Pa
   };
 }
 
+function countTextChars(items: unknown[]): number {
+  let chars = 0;
+  for (const rawItem of items) {
+    const str = (rawItem as { str?: string }).str;
+    if (str) chars += str.replace(/\s/g, "").length;
+  }
+  return chars;
+}
+
+/**
+ * True when every visible text box sits in the outer band of the page and is
+ * small enough to be page furniture (a header, footer, or page number). Such
+ * text does not make an otherwise empty page meaningful. Text with no usable
+ * position is treated as content.
+ */
+function textIsPageFurniture(items: unknown[], view: number[]): boolean {
+  const [viewMinX, viewMinY, viewMaxX, viewMaxY] = view;
+  const band = Math.min(
+    MARGIN_BAND_POINTS,
+    (viewMaxX - viewMinX) * 0.15,
+    (viewMaxY - viewMinY) * 0.15,
+  );
+
+  let sawText = false;
+
+  for (const rawItem of items) {
+    const item = rawItem as {
+      str?: string;
+      transform?: number[];
+      width?: number;
+      height?: number;
+    };
+    if (!item.str || item.str.trim().length === 0) continue;
+
+    const itemBox = textItemBox(item);
+    if (!itemBox) return false;
+
+    const height =
+      item.height ?? (item.transform ? Math.hypot(item.transform[2], item.transform[3]) : 0);
+    if (height > MAX_PAGE_FURNITURE_TEXT_HEIGHT) return false;
+
+    const inMargin =
+      itemBox.maxY <= viewMinY + band ||
+      itemBox.minY >= viewMaxY - band ||
+      itemBox.maxX <= viewMinX + band ||
+      itemBox.minX >= viewMaxX - band;
+    if (!inMargin) return false;
+
+    sawText = true;
+  }
+
+  return sawText;
+}
+
+interface RenderedAnalysis {
+  inkRatio: number;
+  bodyInkRatio: number;
+  bbox: BBox | null;
+}
+
+/** Render one page and measure how much of it is actually inked. */
+async function analyzeRenderedPage(
+  page: AnalyzablePage,
+  canvasModule: CanvasModule,
+): Promise<RenderedAnalysis | null> {
+  const [viewMinX, viewMinY, viewMaxX, viewMaxY] = page.view;
+  const longestSide = Math.max(viewMaxX - viewMinX, viewMaxY - viewMinY);
+  // Oversized pages (plotters, posters) are downscaled further to keep the
+  // rendered bitmap small; the ink ratio is unaffected.
+  const scale =
+    longestSide > 0 ? Math.min(RENDER_SCALE, MAX_RENDER_SIDE / longestSide) : RENDER_SCALE;
+  const viewport = page.getViewport({ scale });
+  const width = Math.max(1, Math.ceil(viewport.width));
+  const height = Math.max(1, Math.ceil(viewport.height));
+  const canvas = canvasModule.createCanvas(width, height);
+  const context = canvas.getContext("2d");
+  if (!context) return null;
+
+  // Fill first so transparent areas count as white paper, not black.
+  context.fillStyle = "#ffffff";
+  context.fillRect(0, 0, width, height);
+  await page.render({ canvasContext: context, viewport, background: "#ffffff" }).promise;
+
+  const pixels = context.getImageData(0, 0, width, height).data;
+  const band = Math.min(
+    MARGIN_BAND_POINTS,
+    (viewMaxX - viewMinX) * 0.15,
+    (viewMaxY - viewMinY) * 0.15,
+  );
+  const bandX = Math.max(0, Math.floor(band * scale));
+  const bandY = Math.max(0, Math.floor(band * scale));
+
+  let ink = 0;
+  let bodyInk = 0;
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < height; y += 1) {
+    const inBodyRow = y >= bandY && y < height - bandY;
+    for (let x = 0; x < width; x += 1) {
+      const index = (y * width + x) * 4;
+      const alpha = pixels[index + 3];
+      if (alpha === 0) continue;
+      if (
+        pixels[index] >= INK_CHANNEL_THRESHOLD &&
+        pixels[index + 1] >= INK_CHANNEL_THRESHOLD &&
+        pixels[index + 2] >= INK_CHANNEL_THRESHOLD
+      ) {
+        continue;
+      }
+      ink += 1;
+      if (inBodyRow && x >= bandX && x < width - bandX) bodyInk += 1;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+
+  const total = width * height;
+  const inkRatio = ink / total;
+  if (ink === 0) return { inkRatio: 0, bodyInkRatio: 0, bbox: null };
+
+  const [x1, y1] = viewport.convertToPdfPoint(minX, minY);
+  const [x2, y2] = viewport.convertToPdfPoint(maxX + 1, maxY + 1);
+  const bbox = finalizeBBox({
+    minX: Math.min(x1, x2),
+    minY: Math.min(y1, y2),
+    maxX: Math.max(x1, x2),
+    maxY: Math.max(y1, y2),
+  });
+
+  return { inkRatio, bodyInkRatio: bodyInk / total, bbox };
+}
+
+/**
+ * Prefer rendered pixels because they describe what a reader actually sees.
+ * Fall back to text/drawing operators if the canvas cannot render the page.
+ */
+async function analyzePage(
+  pdfjs: PdfjsModule,
+  page: AnalyzablePage,
+  canvasModule: CanvasModule | null,
+): Promise<PageAnalysis> {
+  const text = await page.getTextContent();
+
+  if (canvasModule) {
+    try {
+      const rendered = await analyzeRenderedPage(page, canvasModule);
+      if (rendered) {
+        const pageFurnitureText = textIsPageFurniture(text.items, page.view);
+        const hasIgnorableText =
+          countTextChars(text.items) < BLANK_TEXT_CHAR_LIMIT || pageFurnitureText;
+        // A page with only a header, footer, or page number can have more ink
+        // than the tiny-ink threshold. Ignore that furniture when every text
+        // item is small and sits in an outer band.
+        const blankByInk = rendered.inkRatio < BLANK_INK_RATIO && hasIgnorableText;
+        const blankByFurniture =
+          rendered.bodyInkRatio < BLANK_INK_RATIO && pageFurnitureText;
+        const blank = blankByInk || blankByFurniture;
+        return { blank, bbox: blank ? null : rendered.bbox };
+      }
+    } catch {
+      // Rendering is best-effort; the operator analysis below still works.
+    }
+  }
+
+  return analyzeOperators(pdfjs, page, text);
+}
+
 function logAnalysisFailure(error: unknown): void {
   // Log the error class only: never file names or document content.
   const reason = error instanceof Error ? error.name : "UnknownError";
@@ -362,12 +602,15 @@ async function analyzePdf(input: Uint8Array): Promise<PageAnalysis[] | null> {
 
   try {
     const pdf = await loadingTask.promise;
+    const canvasModule = await loadCanvas();
     const analyses: PageAnalysis[] = [];
 
     for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
       try {
         const page = await pdf.getPage(pageNumber);
-        analyses.push(await analyzePage(pdfjs, page as unknown as AnalyzablePage));
+        analyses.push(
+          await analyzePage(pdfjs, page as unknown as AnalyzablePage, canvasModule),
+        );
         page.cleanup();
       } catch (error) {
         logAnalysisFailure(error);
@@ -468,6 +711,7 @@ export async function cleanPdf(input: Uint8Array, options: PdfOptions): Promise<
         spacesCollapsed: 0,
         spacesTrimmed: 0,
         emptyParagraphsRemoved: 0,
+        blankLinesRemoved: 0,
         pageBreaksRemoved: 0,
         blankPagesRemoved: 0,
         croppedPages: 0,
@@ -493,6 +737,7 @@ export async function cleanPdf(input: Uint8Array, options: PdfOptions): Promise<
         spacesCollapsed: 0,
         spacesTrimmed: 0,
         emptyParagraphsRemoved: 0,
+        blankLinesRemoved: 0,
         pageBreaksRemoved: 0,
         blankPagesRemoved: 0,
         croppedPages: 0,
@@ -573,6 +818,7 @@ export async function cleanPdf(input: Uint8Array, options: PdfOptions): Promise<
       spacesCollapsed: 0,
       spacesTrimmed: 0,
       emptyParagraphsRemoved: 0,
+      blankLinesRemoved: 0,
       pageBreaksRemoved: 0,
       blankPagesRemoved,
       croppedPages,

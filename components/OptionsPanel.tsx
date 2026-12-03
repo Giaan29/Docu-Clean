@@ -128,8 +128,8 @@ export function OptionsPanel({
         <Toggle
           checked={docx.removeEmptyParagraphs}
           disabled={disabled}
-          hint="Keep drawings, fields, bookmarks, and section breaks."
-          label="Remove empty paragraphs"
+          hint="Also removes blank lines made with line breaks. Keeps drawings, fields, bookmarks, and section breaks."
+          label="Remove empty paragraphs and blank lines"
           onChange={(checked) => onDocxChange({ ...docx, removeEmptyParagraphs: checked })}
         />
         <SelectField
@@ -176,7 +176,7 @@ export function OptionsPanel({
       <Toggle
         checked={pdf.removeBlankPages}
         disabled={disabled}
-        hint="Pages with no text, images, or visible marks."
+        hint="Pages that look empty, including scanned blanks and page-number-only pages."
         label="Remove blank pages"
         onChange={(checked) => onPdfChange({ ...pdf, removeBlankPages: checked })}
       />

@@ -8,8 +8,9 @@ const securityHeaders = [
 ];
 
 const nextConfig: NextConfig = {
-  // pdfjs-dist loads its worker and font data at runtime; keep it external.
-  serverExternalPackages: ["pdfjs-dist"],
+  // pdfjs-dist loads its worker, font data, and native canvas at runtime;
+  // keep both packages external so they resolve from node_modules.
+  serverExternalPackages: ["pdfjs-dist", "@napi-rs/canvas"],
   async headers() {
     return [
       {

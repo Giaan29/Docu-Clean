@@ -17,6 +17,10 @@ import { fixture } from "./helpers";
 
 const BASE: PdfOptions = DEFAULT_PDF_OPTIONS;
 
+// 4x4 solid white PNG (generated with @napi-rs/canvas).
+const WHITE_PNG =
+  "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAABHNCSVQICAgIfAhkiAAAAAFzUkdCAK7OHOkAAAAWSURBVAiZY/z///9/BiTAxIAGCAsAAAZdBAS4SSTsAAAAAElFTkSuQmCC";
+
 async function twoPagePdf(firstText: string, secondText: string): Promise<Uint8Array> {
   const document = await PDFDocument.create();
   const font = await document.embedFont(StandardFonts.Helvetica);
@@ -112,6 +116,89 @@ describe("PDF engine: blank pages", () => {
     expect(result.report.changed).toBe(true);
   });
 
+  it("removes a page whose only content is a full-page white image", async () => {
+    const document = await PDFDocument.create();
+    const font = await document.embedFont(StandardFonts.Helvetica);
+    const white = await document.embedPng(WHITE_PNG);
+
+    // Scanned blank pages are usually a white image covering the whole page.
+    const scannedBlank = document.addPage([400, 600]);
+    scannedBlank.drawImage(white, { x: 0, y: 0, width: 400, height: 600 });
+
+    const content = document.addPage([400, 600]);
+    content.drawText("Content", { x: 100, y: 500, size: 14, font });
+
+    const result = await cleanPdf(await document.save(), BASE);
+
+    expect(result.report.blankPagesRemoved).toBe(1);
+    expect(result.report.pagesAfter).toBe(1);
+  });
+
+  it("removes a page that only contains a page number", async () => {
+    const document = await PDFDocument.create();
+    const font = await document.embedFont(StandardFonts.Helvetica);
+
+    const numbered = document.addPage([400, 600]);
+    numbered.drawText("2", { x: 195, y: 20, size: 10, font });
+
+    const content = document.addPage([400, 600]);
+    content.drawText("Content", { x: 100, y: 500, size: 14, font });
+
+    const result = await cleanPdf(await document.save(), BASE);
+
+    expect(result.report.blankPagesRemoved).toBe(1);
+    expect(result.report.pagesAfter).toBe(1);
+  });
+
+  it("removes a blank page that only contains a header and footer", async () => {
+    const document = await PDFDocument.create();
+    const font = await document.embedFont(StandardFonts.Helvetica);
+
+    const furniture = document.addPage([400, 600]);
+    furniture.drawText("Chapter one - running header", { x: 50, y: 570, size: 10, font });
+    furniture.drawText("Page 2 of 5", { x: 170, y: 20, size: 10, font });
+
+    const content = document.addPage([400, 600]);
+    content.drawText("Content", { x: 100, y: 500, size: 14, font });
+
+    const result = await cleanPdf(await document.save(), BASE);
+
+    expect(result.report.blankPagesRemoved).toBe(1);
+    expect(result.report.pagesAfter).toBe(1);
+  });
+
+  it("keeps a page whose only text is a large heading in the margin band", async () => {
+    const document = await PDFDocument.create();
+    const font = await document.embedFont(StandardFonts.Helvetica);
+
+    const heading = document.addPage([400, 600]);
+    heading.drawText("Chapter One", { x: 100, y: 560, size: 24, font });
+    heading.drawText("Page 2", { x: 180, y: 20, size: 10, font });
+
+    const content = document.addPage([400, 600]);
+    content.drawText("Content", { x: 100, y: 500, size: 14, font });
+
+    const result = await cleanPdf(await document.save(), BASE);
+
+    expect(result.report.blankPagesRemoved).toBe(0);
+    expect(result.report.pagesAfter).toBe(2);
+  });
+
+  it("keeps a page with a short line of body text", async () => {
+    const document = await PDFDocument.create();
+    const font = await document.embedFont(StandardFonts.Helvetica);
+
+    const short = document.addPage([400, 600]);
+    short.drawText("Hello", { x: 180, y: 300, size: 14, font });
+
+    const content = document.addPage([400, 600]);
+    content.drawText("Content", { x: 100, y: 500, size: 14, font });
+
+    const result = await cleanPdf(await document.save(), BASE);
+
+    expect(result.report.blankPagesRemoved).toBe(0);
+  });
+
   it("does not remove every page when the whole file is blank", async () => {
     const document = await PDFDocument.create();
     const page = document.addPage([400, 600]);
@@ -165,7 +252,10 @@ describe("PDF engine: cropping", () => {
   });
 
   it("uses per-page boxes when uniform mode is off", async () => {
-    const input = await twoPagePdf("A long line of text on the first page", "B");
+    const input = await twoPagePdf(
+      "A long line of text on the first page",
+      "A second page with more text",
+    );
     const result = await cleanPdf(input, {
       ...BASE,
       removeBlankPages: false,

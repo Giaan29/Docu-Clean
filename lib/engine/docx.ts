@@ -20,6 +20,7 @@ interface DocxStats {
   spacesCollapsed: number;
   spacesTrimmed: number;
   emptyParagraphsRemoved: number;
+  blankLinesRemoved: number;
   pageBreaksRemoved: number;
 }
 
@@ -80,6 +81,47 @@ const BLOCKER_TAGS = new Set([
   "w:moveTo",
   "w:altChunk",
   "w:txbxContent",
+]);
+
+/**
+ * Markers that produce no visible ink. They must not interrupt a run of line
+ * breaks, or a blank line with a bookmark in it would look like content.
+ */
+const INVISIBLE_TAGS = new Set([
+  "w:bookmarkStart",
+  "w:bookmarkEnd",
+  "w:commentRangeStart",
+  "w:commentRangeEnd",
+  "w:commentReference",
+  "w:proofErr",
+  "w:lastRenderedPageBreak",
+  "w:permStart",
+  "w:permEnd",
+  "w:moveFromRangeStart",
+  "w:moveFromRangeEnd",
+  "w:moveToRangeStart",
+  "w:moveToRangeEnd",
+]);
+
+/**
+ * Visible elements that are not plain text. A line break next to one of these
+ * is a real line, so blank-line collapsing must stop at it.
+ */
+const VISIBLE_CONTENT_TAGS = new Set(
+  [...BLOCKER_TAGS].filter((tag) => !INVISIBLE_TAGS.has(tag)),
+);
+
+/** Containers that hold no text or line breaks, or that are handled separately. */
+const LINE_BREAK_SKIP_TAGS = new Set([
+  "w:p",
+  "w:pPr",
+  "w:rPr",
+  "w:tbl",
+  "w:tblPr",
+  "w:tblGrid",
+  "w:trPr",
+  "w:tcPr",
+  "w:sectPr",
 ]);
 
 function tagName(node: XmlNode): string | undefined {
@@ -149,6 +191,31 @@ function collapseSpaces(node: XmlNode, stats: DocxStats): void {
   preserveEdgeWhitespace(node, collapsed);
 }
 
+/**
+ * Word often splits a paragraph across several runs, so a double space can sit
+ * on the boundary between two `w:t` nodes where the per-node pass cannot see
+ * it. Drop the leading spaces of a node when the previous node already ends
+ * with one, keeping exactly one space between them.
+ */
+function collapseSpacesAcrossNodes(nodes: XmlNode[], stats: DocxStats): void {
+  let previousEndsWithSpace = false;
+
+  for (const node of nodes) {
+    let text = nodeText(node);
+
+    if (previousEndsWithSpace && text.startsWith(" ")) {
+      const stripped = text.replace(/^ +/, "");
+      stats.spacesCollapsed += text.length - stripped.length;
+      setNodeText(node, stripped);
+      preserveEdgeWhitespace(node, stripped);
+      text = stripped;
+    }
+
+    // Empty text nodes must not break the chain between two runs.
+    if (text.length > 0) previousEndsWithSpace = text.endsWith(" ");
+  }
+}
+
 function collectTextNodes(node: XmlNode, out: XmlNode[]): void {
   for (const child of childNodes(node)) {
     const tag = tagName(child);
@@ -203,11 +270,17 @@ function processParagraph(
 
   if (options.collapseSpaces) {
     for (const node of textNodes) collapseSpaces(node, stats);
+    collapseSpacesAcrossNodes(textNodes, stats);
   }
 
   // Table text is only space-collapsed; cells and their layout stay as they are.
   if (options.trimParagraphEdges && !inTable) {
     trimParagraphEdges(textNodes, stats);
+  }
+
+  // Removing blank lines in a table cell would change the cell's height.
+  if (!inTable) {
+    removeBlankLineBreaks(paragraph, options, stats);
   }
 }
 
@@ -255,6 +328,126 @@ function paragraphIsEmpty(paragraph: XmlNode): boolean {
 
 function isPageBreak(node: XmlNode): boolean {
   return attributes(node)["@_w:type"] === "page";
+}
+
+/** A soft line break. Page and column breaks are not blank lines. */
+function isLineBreak(node: XmlNode): boolean {
+  const tag = tagName(node);
+  if (tag === "w:cr") return true;
+  if (tag !== "w:br") return false;
+  const type = attributes(node)["@_w:type"];
+  return type === undefined || type === "textWrapping";
+}
+
+interface ParagraphEntry {
+  kind: "text" | "break" | "other";
+  blank?: boolean;
+  node?: XmlNode;
+  parent?: XmlNode;
+}
+
+function entryHasContent(entry: ParagraphEntry): boolean {
+  return entry.kind === "other" || (entry.kind === "text" && !entry.blank);
+}
+
+/**
+ * Flatten a paragraph into text, line-break, and visible-content entries in
+ * document order. Nested paragraphs and tables are processed on their own.
+ */
+function collectParagraphEntries(node: XmlNode, entries: ParagraphEntry[]): void {
+  for (const child of childNodes(node)) {
+    const tag = tagName(child);
+    if (!tag || tag === "#text" || LINE_BREAK_SKIP_TAGS.has(tag)) continue;
+
+    if (tag === "w:t") {
+      entries.push({ kind: "text", blank: nodeText(child).trim().length === 0 });
+      continue;
+    }
+
+    if (isLineBreak(child)) {
+      entries.push({ kind: "break", node: child, parent: node });
+      continue;
+    }
+
+    if (VISIBLE_CONTENT_TAGS.has(tag)) {
+      entries.push({ kind: "other" });
+      continue;
+    }
+
+    collectParagraphEntries(child, entries);
+  }
+}
+
+function removeChildNode(parent: XmlNode, child: XmlNode): void {
+  const tag = tagName(parent);
+  if (!tag) return;
+  const children = childNodes(parent);
+  const index = children.indexOf(child);
+  if (index >= 0) children.splice(index, 1);
+}
+
+/**
+ * Remove blank lines made of `w:br`/`w:cr` line breaks.
+ *
+ * Word stores a blank line either as an empty paragraph or as extra line
+ * breaks inside a run. The paragraph pass below handles the first form; this
+ * handles the second. A single break between two lines is kept, because that
+ * is how Word wraps a multi-line address or title. Leading/trailing breaks and
+ * runs of breaks beyond the configured blank-line limit are removed.
+ */
+function removeBlankLineBreaks(
+  paragraph: XmlNode,
+  options: DocxOptions,
+  stats: DocxStats,
+): void {
+  const entries: ParagraphEntry[] = [];
+  collectParagraphEntries(paragraph, entries);
+
+  // Removing every empty paragraph also means no blank lines anywhere.
+  const maxBlank = options.removeEmptyParagraphs ? 0 : options.maxConsecutiveBlankLines;
+
+  let index = 0;
+  while (index < entries.length) {
+    if (entries[index].kind !== "break") {
+      index += 1;
+      continue;
+    }
+
+    const start = index;
+    let end = index;
+    while (end + 1 < entries.length) {
+      const next = entries[end + 1];
+      // Whitespace between two breaks is still an empty line.
+      if (next.kind === "break" || (next.kind === "text" && next.blank)) {
+        end += 1;
+        continue;
+      }
+      break;
+    }
+
+    const breaks: ParagraphEntry[] = [];
+    for (let cursor = start; cursor <= end; cursor += 1) {
+      if (entries[cursor].kind === "break") breaks.push(entries[cursor]);
+    }
+
+    const hasContentBefore = entries.slice(0, start).some(entryHasContent);
+    const hasContentAfter = entries.slice(end + 1).some(entryHasContent);
+
+    // One break between two lines is a normal line break. Each extra break is
+    // a blank line. At a paragraph edge every break is a blank line.
+    let allowed = hasContentBefore && hasContentAfter ? maxBlank + 1 : maxBlank;
+    if (options.removeTrailingBlankContent && !hasContentAfter) allowed = 0;
+
+    const removeCount = Math.max(0, breaks.length - allowed);
+    for (let cursor = breaks.length - 1; cursor >= breaks.length - removeCount; cursor -= 1) {
+      const entry = breaks[cursor];
+      if (!entry.node || !entry.parent) continue;
+      removeChildNode(entry.parent, entry.node);
+      stats.blankLinesRemoved += 1;
+    }
+
+    index = end + 1;
+  }
 }
 
 function pageBreakBeforeEnabled(node: XmlNode): boolean {
@@ -502,6 +695,7 @@ export async function cleanDocx(
     spacesCollapsed: 0,
     spacesTrimmed: 0,
     emptyParagraphsRemoved: 0,
+    blankLinesRemoved: 0,
     pageBreaksRemoved: 0,
   };
 
@@ -525,6 +719,7 @@ export async function cleanDocx(
     stats.spacesCollapsed > 0 ||
     stats.spacesTrimmed > 0 ||
     stats.emptyParagraphsRemoved > 0 ||
+    stats.blankLinesRemoved > 0 ||
     stats.pageBreaksRemoved > 0;
 
   // If nothing changed, hand back the original archive byte-for-byte. Re-zipping
@@ -541,6 +736,7 @@ export async function cleanDocx(
         spacesCollapsed: 0,
         spacesTrimmed: 0,
         emptyParagraphsRemoved: 0,
+        blankLinesRemoved: 0,
         pageBreaksRemoved: 0,
         blankPagesRemoved: 0,
         croppedPages: 0,
@@ -582,6 +778,7 @@ export async function cleanDocx(
       spacesCollapsed: stats.spacesCollapsed,
       spacesTrimmed: stats.spacesTrimmed,
       emptyParagraphsRemoved: stats.emptyParagraphsRemoved,
+      blankLinesRemoved: stats.blankLinesRemoved,
       pageBreaksRemoved: stats.pageBreaksRemoved,
       blankPagesRemoved: 0,
       croppedPages: 0,

@@ -29,6 +29,23 @@ describe("DOCX engine: spaces", () => {
     expect(XMLValidator.validate(xml)).toBe(true);
   });
 
+  it("collapses spaces split across Word runs", async () => {
+    const input = await makeDocx(
+      '<w:p><w:r><w:t xml:space="preserve">Hello </w:t></w:r>' +
+        '<w:r><w:t xml:space="preserve"> world</w:t></w:r></w:p>',
+    );
+
+    const result = await cleanDocx(input, BASE);
+    const xml = await readDocxPart(result.bytes, "word/document.xml");
+    const text = [...xml.matchAll(/<w:t[^>]*>([\s\S]*?)<\/w:t>/g)]
+      .map((match) => match[1])
+      .join("");
+
+    expect(result.report.spacesCollapsed).toBe(1);
+    expect(text).toContain("Hello world");
+    expect(text).not.toContain("Hello  world");
+  });
+
   it("can leave spaces alone when both space options are off", async () => {
     const result = await cleanFixture("double-spaces.docx", {
       ...BASE,
@@ -40,6 +57,102 @@ describe("DOCX engine: spaces", () => {
     expect(result.report.spacesCollapsed).toBe(0);
     expect(result.report.spacesTrimmed).toBe(0);
     expect(xml).toContain("The  quick   brown    fox.");
+  });
+});
+
+describe("DOCX engine: blank lines", () => {
+  it("removes leading, trailing, and repeated line breaks inside a paragraph", async () => {
+    const input = await makeDocx(
+      [
+        "<w:p><w:r>",
+        "<w:br/>",
+        "<w:t>Gi</w:t><w:br/>",
+        "<w:t>an</w:t><w:br/><w:br/><w:br/>",
+        "<w:t>Hello</w:t><w:br/><w:br/><w:br/><w:br/>",
+        "</w:r></w:p>",
+        "<w:sectPr/>",
+      ].join(""),
+    );
+
+    const result = await cleanDocx(input, BASE);
+    const xml = await readDocxPart(result.bytes, "word/document.xml");
+
+    // One leading, two of the three middle, and all four trailing breaks go.
+    expect(result.report.blankLinesRemoved).toBe(7);
+    expect(result.report.changed).toBe(true);
+    expect((xml.match(/<w:br\/>/g) ?? []).length).toBe(2);
+    expect(xml).toContain("Gi");
+    expect(xml).toContain("an");
+    expect(xml).toContain("Hello");
+    expect(XMLValidator.validate(xml)).toBe(true);
+  });
+
+  it("keeps a single line break between two lines of text", async () => {
+    const input = await makeDocx(
+      '<w:p><w:r><w:t>Line one</w:t><w:br/><w:t>Line two</w:t></w:r></w:p><w:sectPr/>',
+    );
+
+    const result = await cleanDocx(input, BASE);
+
+    expect(result.report.blankLinesRemoved).toBe(0);
+    expect(result.report.changed).toBe(false);
+    expect(Buffer.from(result.bytes).equals(Buffer.from(input))).toBe(true);
+  });
+
+  it("honours the blank-line limit when empty paragraph removal is off", async () => {
+    const input = await makeDocx(
+      [
+        "<w:p><w:r>",
+        "<w:t>First</w:t><w:br/><w:br/><w:br/>",
+        "<w:t>Second</w:t><w:br/><w:br/><w:br/>",
+        "</w:r></w:p>",
+        "<w:sectPr/>",
+      ].join(""),
+    );
+
+    const result = await cleanDocx(input, {
+      ...BASE,
+      removeEmptyParagraphs: false,
+      removeTrailingBlankContent: false,
+      maxConsecutiveBlankLines: 1,
+    });
+    const xml = await readDocxPart(result.bytes, "word/document.xml");
+
+    // Keep two middle breaks (one blank line) and one trailing break.
+    expect(result.report.blankLinesRemoved).toBe(3);
+    expect((xml.match(/<w:br\/>/g) ?? []).length).toBe(3);
+  });
+
+  it("removes a paragraph that only contains line breaks", async () => {
+    const input = await makeDocx(
+      '<w:p><w:r><w:br/><w:br/><w:br/></w:r></w:p><w:p><w:r><w:t>Body</w:t></w:r></w:p><w:sectPr/>',
+    );
+
+    const result = await cleanDocx(input, BASE);
+    const xml = await readDocxPart(result.bytes, "word/document.xml");
+
+    expect(result.report.blankLinesRemoved).toBe(3);
+    expect(result.report.emptyParagraphsRemoved).toBe(1);
+    expect(xml).toContain("Body");
+    expect((xml.match(/<w:p\/>/g) ?? []).length).toBe(0);
+  });
+
+  it("leaves line breaks in table cells alone", async () => {
+    const input = await makeDocx(
+      [
+        "<w:tbl><w:tr><w:tc><w:p><w:r>",
+        "<w:t>Cell</w:t><w:br/><w:br/><w:br/>",
+        "</w:r></w:p></w:tc></w:tr></w:tbl>",
+        "<w:p><w:r><w:t>Body</w:t></w:r></w:p>",
+        "<w:sectPr/>",
+      ].join(""),
+    );
+
+    const result = await cleanDocx(input, BASE);
+
+    expect(result.report.blankLinesRemoved).toBe(0);
+    expect(result.report.changed).toBe(false);
+    expect(Buffer.from(result.bytes).equals(Buffer.from(input))).toBe(true);
   });
 });
 

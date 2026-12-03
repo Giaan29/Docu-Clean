@@ -26,6 +26,7 @@ export function totalChanges(report: CleanReport): number {
   return (
     totalSpacesRemoved(report) +
     report.emptyParagraphsRemoved +
+    report.blankLinesRemoved +
     report.pageBreaksRemoved +
     report.blankPagesRemoved +
     report.croppedPages
