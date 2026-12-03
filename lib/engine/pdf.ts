@@ -1,4 +1,12 @@
-import { EncryptedPDFError, PDFDocument } from "@cantoo/pdf-lib";
+import {
+  EncryptedPDFError,
+  PDFArray,
+  PDFDocument,
+  PDFRawStream,
+  PDFStream,
+  decodePDFRawStream,
+} from "@cantoo/pdf-lib";
+import type { PDFObject } from "@cantoo/pdf-lib";
 import { LIMITS } from "../limits";
 import { CleanError, type CleanReport, type PdfOptions } from "./types";
 
@@ -627,6 +635,160 @@ async function analyzePdf(input: Uint8Array): Promise<PageAnalysis[] | null> {
   }
 }
 
+const PAINTING_OPERATORS = new Set([
+  "Tj",
+  "TJ",
+  "'",
+  '"',
+  "Do",
+  "S",
+  "s",
+  "f",
+  "F",
+  "f*",
+  "B",
+  "B*",
+  "b",
+  "b*",
+  "sh",
+  "BI",
+]);
+
+function isContentDelimiter(char: string): boolean {
+  return "()<>[]{}/%".includes(char);
+}
+
+function isContentWhitespace(char: string): boolean {
+  return char === " " || char === "\n" || char === "\r" || char === "\t" || char === "\f";
+}
+
+/**
+ * Very small content-stream scanner used only when pdfjs cannot open the file.
+ * It looks for operators that can paint text, images, or paths. A stream with
+ * no painting operator is treated as blank. The scan is deliberately
+ * conservative: any unknown painting-looking token keeps the page.
+ */
+function contentHasVisiblePaint(streams: Uint8Array[]): boolean {
+  const decoder = new TextDecoder("latin1");
+
+  for (const bytes of streams) {
+    const text = decoder.decode(bytes);
+    let index = 0;
+
+    while (index < text.length) {
+      const char = text[index];
+
+      if (isContentWhitespace(char) || isContentDelimiter(char)) {
+        // Skip literal strings, hex strings, names, arrays, and dictionaries
+        // without treating their contents as operators.
+        if (char === "%") {
+          while (index < text.length && text[index] !== "\n" && text[index] !== "\r") {
+            index += 1;
+          }
+          continue;
+        }
+        if (char === "(") {
+          let depth = 1;
+          index += 1;
+          while (index < text.length && depth > 0) {
+            const inner = text[index];
+            if (inner === "\\") {
+              index += 2;
+              continue;
+            }
+            if (inner === "(") depth += 1;
+            if (inner === ")") depth -= 1;
+            index += 1;
+          }
+          continue;
+        }
+        if (char === "<" && text[index + 1] !== "<") {
+          index += 1;
+          while (index < text.length && text[index] !== ">") index += 1;
+          index += 1;
+          continue;
+        }
+        if (char === "/") {
+          index += 1;
+          while (
+            index < text.length &&
+            !isContentWhitespace(text[index]) &&
+            !isContentDelimiter(text[index])
+          ) {
+            index += 1;
+          }
+          continue;
+        }
+        index += 1;
+        continue;
+      }
+
+      const start = index;
+      while (
+        index < text.length &&
+        !isContentWhitespace(text[index]) &&
+        !isContentDelimiter(text[index])
+      ) {
+        index += 1;
+      }
+
+      if (PAINTING_OPERATORS.has(text.slice(start, index))) return true;
+    }
+  }
+
+  return false;
+}
+
+function collectContentStreams(
+  object: PDFObject,
+  document: PDFDocument,
+  out: Uint8Array[],
+): void {
+  const resolved = document.context.lookup(object);
+  if (resolved instanceof PDFStream) {
+    out.push(
+      resolved instanceof PDFRawStream
+        ? decodePDFRawStream(resolved).decode()
+        : resolved.getContents(),
+    );
+    return;
+  }
+  if (resolved instanceof PDFArray) {
+    for (const item of resolved.asArray()) collectContentStreams(item, document, out);
+  }
+}
+
+/**
+ * Fallback analysis for PDFs that pdfjs cannot parse. It can only identify
+ * pages whose content streams contain no painting operators; it cannot measure
+ * margins. A damaged page is treated as non-blank so no content is lost.
+ */
+function analyzePdfStructure(document: PDFDocument): PageAnalysis[] {
+  const analyses: PageAnalysis[] = [];
+
+  for (let index = 0; index < document.getPageCount(); index += 1) {
+    try {
+      const page = document.getPage(index);
+      // A page with form fields, links, or other annotations is not blank even
+      // if its content stream paints nothing.
+      const annots = page.node.Annots();
+      if (annots && annots.size() > 0) {
+        analyses.push({ blank: false, bbox: null });
+        continue;
+      }
+
+      const contents = page.node.Contents();
+      const streams: Uint8Array[] = [];
+      if (contents) collectContentStreams(contents, document, streams);
+      analyses.push({ blank: !contentHasVisiblePaint(streams), bbox: null });
+    } catch {
+      analyses.push({ blank: false, bbox: null });
+    }
+  }
+
+  return analyses;
+}
+
 function clampBox(box: BBox, outer: PageBox, padding: number): PageBox | null {
   const x = Math.max(outer.x, box.minX - padding);
   const y = Math.max(outer.y, box.minY - padding);
@@ -721,31 +883,12 @@ export async function cleanPdf(input: Uint8Array, options: PdfOptions): Promise<
     };
   }
 
-  const analyses = await analyzePdf(input);
-
-  // Analysis is only needed for optional features. If pdfjs cannot read the
-  // document, return the original bytes untouched instead of failing.
-  if (!analyses) {
-    return {
-      bytes: input,
-      report: {
-        format: "pdf",
-        bytesBefore: input.length,
-        bytesAfter: input.length,
-        pagesBefore,
-        pagesAfter: pagesBefore,
-        spacesCollapsed: 0,
-        spacesTrimmed: 0,
-        emptyParagraphsRemoved: 0,
-        blankLinesRemoved: 0,
-        pageBreaksRemoved: 0,
-        blankPagesRemoved: 0,
-        croppedPages: 0,
-        analysisSkipped: true,
-        changed: false,
-      },
-    };
-  }
+  const fullAnalyses = await analyzePdf(input);
+  const analysisSkipped = fullAnalyses === null;
+  // If pdfjs cannot open the document, fall back to the content streams that
+  // pdf-lib can still read. This removes pages with no painting operators even
+  // though margins cannot be measured.
+  const analyses = fullAnalyses ?? analyzePdfStructure(document);
 
   const blankIndexes: number[] = [];
   if (options.removeBlankPages) {
@@ -822,7 +965,7 @@ export async function cleanPdf(input: Uint8Array, options: PdfOptions): Promise<
       pageBreaksRemoved: 0,
       blankPagesRemoved,
       croppedPages,
-      analysisSkipped: false,
+      analysisSkipped,
       changed,
     },
   };

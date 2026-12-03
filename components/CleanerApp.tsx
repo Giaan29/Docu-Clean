@@ -59,7 +59,7 @@ function alreadyCleanMessage(
   report: CleanReport,
 ): string {
   if (report.analysisSkipped) {
-    return "This PDF could not be analyzed, so blank pages and page margins were left untouched.";
+    return "This PDF could not be fully analyzed. Only pages with no visible content could be checked, so page margins were left untouched.";
   }
 
   if (format === "docx") {
@@ -273,7 +273,7 @@ export function CleanerApp() {
             message={alreadyCleanMessage(format, docxOptions, pdfOptions, report)}
             onClear={handleClear}
             result={result}
-            title={report.analysisSkipped ? "Could not analyze this PDF" : "Already clean"}
+            title={report.analysisSkipped ? "Could not fully analyze this PDF" : "Already clean"}
           />
         );
       }
@@ -474,6 +474,13 @@ function ResultView({ file, format, report, result, onClear }: ResultViewProps) 
       </div>
 
       <ReportTable report={report} />
+
+      {report.analysisSkipped ? (
+        <p className="report__note">
+          This PDF could not be fully analyzed. Only pages with no visible content were
+          removed; page margins were left untouched.
+        </p>
+      ) : null}
 
       <div className="result__actions">
         <a

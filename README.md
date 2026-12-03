@@ -33,9 +33,10 @@ PDF pages are fixed layout. The cleaner does not reflow text or remove spaces be
 words, and the interface says so next to the options. Cropping changes only the CropBox,
 so the original content is never deleted.
 
-If a PDF's contents cannot be analyzed, the file is returned unchanged with a notice
-instead of failing the request. A single unreadable page is treated as non-blank so the
-rest of the document is still processed.
+If a PDF's contents cannot be fully analyzed, the cleaner falls back to the page content
+streams: pages with no visible drawing operators are still removed, but page margins are
+left untouched and the report says the analysis was partial. A single unreadable page is
+treated as non-blank so the rest of the document is still processed.
 
 Word page counts are not shown in the report because true pagination depends on the app
 that opens the file. The report shows spaces, paragraphs, page breaks, and file size
